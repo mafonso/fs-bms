@@ -64,6 +64,7 @@ static TaskHandle_t s_task;
 // ---- BLE link: written by callbacks, read by the bms task after an event bit ----
 static uint8_t s_own_addr_type;
 static volatile uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
+static volatile bool s_awaiting_connect;   // session() is waiting for BLE_GAP_EVENT_CONNECT
 static volatile int s_op_rc, s_connect_rc, s_enc_rc;
 static ble_addr_t s_pin;            // configured address (s_pinned)
 static bool s_pinned;
@@ -266,6 +267,13 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         xEventGroupSetBits(s_ev, EV_SCAN_DONE);
         break;
     case BLE_GAP_EVENT_CONNECT:
+        if (ev->connect.status == 0 && !s_awaiting_connect) {
+            // Completed after session() gave up waiting: nobody owns this link, and with one
+            // connection slot it would make every later connect fail with BLE_HS_ENOMEM.
+            ESP_LOGW(TAG, "late connection: closing it");
+            ble_gap_terminate(ev->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            break;
+        }
         s_connect_rc = ev->connect.status;
         if (ev->connect.status == 0) {
             s_conn = ev->connect.conn_handle;
@@ -560,13 +568,23 @@ static bool session(char *err, size_t err_len)
     }
 
     set_state("connecting");
+    // A link left over from an earlier session holds the only connection slot; close it first.
+    struct ble_gap_conn_desc stale;
+    if (ble_gap_conn_find_by_addr(&s_peer, &stale) == 0) {
+        ESP_LOGW(TAG, "closing a leftover connection to the BMS");
+        xEventGroupClearBits(s_ev, EV_DISCONNECT);
+        ble_gap_terminate(stale.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        xEventGroupWaitBits(s_ev, EV_DISCONNECT, pdTRUE, pdFALSE, pdMS_TO_TICKS(3000));
+    }
     xEventGroupClearBits(s_ev, EV_CONNECT | EV_DISCONNECT | EV_OP | EV_FRAME | EV_ENC);
     s_connect_rc = -1;
+    s_awaiting_connect = true;
     int rc = ble_gap_connect(s_own_addr_type, &s_peer, CONNECT_MS, NULL, gap_event, NULL);
     if (rc == 0) {
         xEventGroupWaitBits(s_ev, EV_CONNECT, pdTRUE, pdFALSE, pdMS_TO_TICKS(CONNECT_MS + 2000));
         rc = s_connect_rc;
     }
+    s_awaiting_connect = false;
     if (rc != 0 || s_conn == BLE_HS_CONN_HANDLE_NONE) {
         if (rc == -1) {
             ble_gap_conn_cancel();
